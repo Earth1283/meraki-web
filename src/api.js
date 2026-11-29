@@ -5,6 +5,23 @@ import { withRetry, fetchWithTimeout, isTransientStatus, TransientHttpError } fr
 // row-level security, not key secrecy, is what scopes data per user.
 export const SUPABASE_URL = 'https://qjzryyxpbofeesmtdpvi.supabase.co';
 export const SUPABASE_ANON_KEY = 'sb_publishable_A46q6yNO7bKHJO4WqrqCkQ_4K8nO2TY';
+export const AUTH_API_VERSION = '2024-01-01';
+
+/** Reads the `aal` claim from a Supabase JWT, or returns null for non-JWTs. */
+export function jwtAal(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
+    return payload?.aal ?? null;
+  } catch {
+    return null;
+  }
+}
 
 // Meraki's own app, for the few things it serves through server functions
 // instead of Supabase (see serverfn.js). Each id is a hash from the app's
@@ -65,7 +82,7 @@ export function signOut() {
   if (!token) return Promise.resolve();
   return fetchWithTimeout(`${SUPABASE_URL}/auth/v1/logout?scope=global`, {
     method: 'POST',
-    headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
+    headers: { apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION, Authorization: `Bearer ${token}` },
   }).then(() => {}, () => {});
 }
 
@@ -77,11 +94,28 @@ function normalizeEmail(input) {
   return trimmed.includes('@') ? trimmed : `${trimmed}@meraki.local`;
 }
 
+async function fetchUserFactors(accessToken) {
+  try {
+    const resp = await fetchWithTimeout(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        'X-Supabase-Api-Version': AUTH_API_VERSION,
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (!resp.ok) return null;
+    const user = await resp.json().catch(() => null);
+    return Array.isArray(user?.factors) ? user.factors : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function login(email, password, { invisible = false } = {}) {
   const normalizedEmail = normalizeEmail(email);
   const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY },
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION },
     body: JSON.stringify({ email: normalizedEmail, password, gotrue_meta_security: {} }),
   });
   if (!resp.ok) {
@@ -90,11 +124,14 @@ export async function login(email, password, { invisible = false } = {}) {
   }
   const v = await resp.json();
   if (!v.access_token || !v.refresh_token) throw new Error('no tokens in login response');
-  const factor = (v.user?.factors ?? []).find((f) => f.factor_type === 'totp' && f.status === 'verified');
+  const factors = Array.isArray(v.user?.factors) ? v.user.factors : await fetchUserFactors(v.access_token);
+  const factor = (factors ?? []).find((f) => f.factor_type === 'totp' && f.status === 'verified');
   // A password grant is always aal1. With a verified authenticator on the
   // account that session is only half signed in, so it's handed back
   // un-stored for the code step (see mfa.js) instead of becoming the session.
-  if (factor) return { mfaRequired: true, pending: { factorId: factor.id, tokens: v, email: normalizedEmail, invisible } };
+  if (factor && jwtAal(v.access_token) !== 'aal2') {
+    return { mfaRequired: true, pending: { factorId: factor.id, tokens: v, email: normalizedEmail, invisible } };
+  }
   return startSession(v, normalizedEmail, invisible);
 }
 
@@ -173,7 +210,7 @@ async function doRefresh(staleToken) {
   }
   const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY },
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION },
     body: JSON.stringify({ refresh_token: session.refresh_token }),
   });
   if (!resp.ok) {
@@ -204,7 +241,10 @@ async function authedRequest(url, init = {}, extraHeaders = {}) {
 }
 
 export function authedFetch(path, init = {}) {
-  return authedRequest(`${SUPABASE_URL}${path}`, init, { apikey: SUPABASE_ANON_KEY });
+  const extraHeaders = path.startsWith('/auth/v1/')
+    ? { apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION }
+    : { apikey: SUPABASE_ANON_KEY };
+  return authedRequest(`${SUPABASE_URL}${path}`, init, extraHeaders);
 }
 
 export class StatementTimeoutError extends Error {}

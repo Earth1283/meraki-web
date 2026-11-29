@@ -6,6 +6,7 @@ import * as api from './api.js';
 import { iconPaths } from './icons.js';
 import { buildInvisibleControls } from './invisible-controls.js';
 import { buildMfaStep } from './mfa-login.js';
+import { cancelPendingLogin } from './mfa.js';
 import { t, LOCALES, getLocale, setLocale } from './i18n.js';
 
 /** Shared language <select> — used on the (pre-auth) login screen and in
@@ -39,7 +40,7 @@ function settleNote(e) {
   if (e.animationName === 'note-swing') e.currentTarget.classList.remove('is-swinging');
 }
 
-export function mountLogin(root, onLoggedIn) {
+export function mountLogin(root, onLoggedIn, { pendingMfa = null, onCancelPending = null } = {}) {
   const emailInput = el('input', { id: 'login-identity', type: 'text', name: 'email', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true, placeholder: t('login.emailPlaceholder') });
   const passwordInput = el('input', { id: 'login-password', type: 'password', name: 'password', autocomplete: 'current-password', required: true, placeholder: '••••••••' });
   const revealButton = el('button', {
@@ -74,6 +75,7 @@ export function mountLogin(root, onLoggedIn) {
             const step = buildMfaStep(result.pending, {
               onDone: onLoggedIn,
               onCancel: () => {
+                cancelPendingLogin(result.pending);
                 passwordInput.value = '';
                 submitBtn.disabled = false;
                 submitBtn.textContent = t('login.submit');
@@ -109,6 +111,16 @@ export function mountLogin(root, onLoggedIn) {
     ],
   );
 
+  const cardBody = pendingMfa
+    ? buildMfaStep(pendingMfa, {
+        onDone: onLoggedIn,
+        onCancel: () => {
+          cancelPendingLogin(pendingMfa);
+          onCancelPending?.();
+        },
+      })
+    : form;
+
   mount(
     root,
     el('div', { class: 'login-screen' }, [
@@ -120,7 +132,7 @@ export function mountLogin(root, onLoggedIn) {
           el('p', { class: 'login-trust-title', text: t('login.privacyTitle') }),
           el('p', { class: 'login-trust-body', text: t('login.privacyBody') }),
         ]),
-        form,
+        cardBody,
       ]),
       el(
         'div',
@@ -132,5 +144,5 @@ export function mountLogin(root, onLoggedIn) {
       ),
     ]),
   );
-  emailInput.focus();
+  if (!pendingMfa) emailInput.focus();
 }

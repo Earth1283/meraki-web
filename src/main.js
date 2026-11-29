@@ -21,6 +21,7 @@ import { installGlobalKeyboard } from './keyboard.js';
 import { enterView } from './motion.js';
 import { installRouter } from './router.js';
 import { keepSessionAlive } from './sessionkeeper.js';
+import { checkSessionMfa } from './mfa.js';
 import { hashFor } from './route.js';
 import { openContextMenu, menuItemsFor } from './contextmenu.js';
 import { i18nReady, t, onChange as onLocaleChange } from './i18n.js';
@@ -40,15 +41,25 @@ const body = document.getElementById('body');
 // mount in the "before" state, then flip to the "after" state on the next
 // frame so the browser has something to interpolate.
 let prevOverviewCollapse = { ...state.overviewCollapse };
+let pendingBootMfa = null;
 
 function render() {
-  if (!isLoggedIn()) {
+  if (!isLoggedIn() || pendingBootMfa) {
     shell.hidden = true;
     loginScreen.hidden = false;
+    if (!pendingBootMfa && loginScreen.querySelector('.mfa-step')) return;
     mountLogin(loginScreen, async () => {
+      pendingBootMfa = null;
       loginScreen.hidden = true;
       shell.hidden = false;
       await afterLogin();
+    }, {
+      pendingMfa: pendingBootMfa,
+      onCancelPending: () => {
+        pendingBootMfa = null;
+        clear(loginScreen);
+        doLogout({ wipe: false });
+      },
     });
     return;
   }
@@ -646,10 +657,22 @@ installGlobalKeyboard();
 keepSessionAlive();
 window.matchMedia('(max-width: 640px)').addEventListener('change', render);
 
-if (isLoggedIn()) {
-  afterLogin().catch((err) => showToast(err.message, 'bad'));
+if (isLoggedIn() && api.jwtAal(api.getSession()?.access_token) === 'aal1') {
+  Promise.all([i18nReady, checkSessionMfa().catch(() => null)]).then(([, pending]) => {
+    if (pending) {
+      pendingBootMfa = pending;
+      render();
+      return;
+    }
+    afterLogin().catch((err) => showToast(err.message, 'bad'));
+    render();
+  });
+} else {
+  if (isLoggedIn()) {
+    afterLogin().catch((err) => showToast(err.message, 'bad'));
+  }
+  // Wait for the active locale's strings before the first paint so the login
+  // screen never flashes raw translation keys; subsequent locale switches are
+  // instant since every locale's fetch already kicked off in i18n.js.
+  i18nReady.then(render);
 }
-// Wait for the active locale's strings before the first paint so the login
-// screen never flashes raw translation keys; subsequent locale switches are
-// instant since every locale's fetch already kicked off in i18n.js.
-i18nReady.then(render);

@@ -83,12 +83,26 @@ function turnOff(code) {
 
 function codeBox(onCode) {
   const input = el('input', {
-    class: 'mfa-code', type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 6,
+    class: 'mfa-code', type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 12,
     placeholder: '000000', 'aria-label': t('mfa.code'), disabled: ui.busy,
   });
-  input.addEventListener('input', () => { if (input.value.length === 6) onCode(input.value); });
-  queueMicrotask(() => { if (!input.disabled) input.focus(); });
-  return input;
+  input.addEventListener('input', () => {
+    const digits = input.value.replace(/\D/g, '').slice(0, 6);
+    if (input.value !== digits) input.value = digits;
+    if (digits.length === 6) onCode(digits);
+  });
+  queueMicrotask(() => { if (!input.disabled && input.isConnected) input.focus(); });
+  return el('form', {
+    class: 'mfa-form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      const digits = input.value.replace(/\D/g, '');
+      if (!ui.busy && digits) onCode(digits);
+    },
+  }, [
+    input,
+    el('button', { type: 'submit', class: 'btn btn-primary btn-sm', disabled: ui.busy, text: ui.busy ? t('mfa.verifying') : t('mfa.verify') }),
+  ]);
 }
 
 const button = (text, onclick, kind = 'ghost', disabled = false) =>
@@ -110,9 +124,10 @@ function status() {
 
 function scan() {
   const { qrSvg, secret } = ui.enrolment;
+  const qrSrc = qrSvg.startsWith('data:') ? qrSvg : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
   return [
     el('p', { class: 'settings-hint', text: t('mfa.scan.body') }),
-    el('img', { class: 'mfa-qr', alt: t('mfa.qrAlt'), src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}` }),
+    el('img', { class: 'mfa-qr', alt: t('mfa.qrAlt'), src: qrSrc }),
     el('p', { class: 'settings-hint', text: t('mfa.secretHint') }),
     el('code', { class: 'mfa-secret', text: secret }),
     codeBox(confirmSetup),
@@ -162,6 +177,10 @@ function draw() {
     ...VIEWS[ui.view](),
     el('p', { class: 'form-error', role: 'alert', hidden: !ui.error, text: ui.error }),
   );
+}
+
+export function isMfaSettingsActive() {
+  return ui.view === 'scan' || ui.view === 'codes' || ui.view === 'disable';
 }
 
 export function buildMfaSettings() {

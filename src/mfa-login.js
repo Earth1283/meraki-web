@@ -18,11 +18,12 @@ export function buildMfaStep(pending, { onDone, onCancel }) {
   const root = el('div', { class: 'mfa-step' });
 
   async function submit(code) {
-    if (busy || !code.trim()) return;
+    const digits = String(code ?? '').replace(/\D/g, '');
+    if (busy || !digits) return;
     busy = true;
     draw();
     try {
-      await mfa.verifyLoginCode(pending, code);
+      await mfa.verifyLoginCode(pending, digits);
       onDone();
     } catch (err) {
       busy = false;
@@ -33,9 +34,13 @@ export function buildMfaStep(pending, { onDone, onCancel }) {
   function draw({ error = '' } = {}) {
     const input = el('input', {
       id: 'mfa-code', class: 'mfa-code', type: 'text', name: 'code', inputmode: 'numeric',
-      autocomplete: 'one-time-code', spellcheck: 'false', maxlength: 6, placeholder: '000000', disabled: busy,
+      autocomplete: 'one-time-code', spellcheck: 'false', maxlength: 12, placeholder: '000000', disabled: busy,
     });
-    input.addEventListener('input', () => { if (input.value.length === 6) submit(input.value); });
+    input.addEventListener('input', () => {
+      const digits = input.value.replace(/\D/g, '').slice(0, 6);
+      if (input.value !== digits) input.value = digits;
+      if (digits.length === 6) submit(digits);
+    });
     root.replaceChildren(el('form', {
       class: 'mfa-form',
       onsubmit: (e) => { e.preventDefault(); submit(input.value); },
@@ -52,7 +57,7 @@ export function buildMfaStep(pending, { onDone, onCancel }) {
       ]),
       el('div', { class: 'mfa-links' }, [el('button', { type: 'button', class: 'mfa-link', disabled: busy, onclick: onCancel, text: t('mfa.cancel') })]),
     ]));
-    if (!busy) input.focus();
+    queueMicrotask(() => { if (!busy && input.isConnected) input.focus(); });
   }
 
   draw();

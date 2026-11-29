@@ -3,7 +3,7 @@
 // function ids are hashes from its current build, like the ones in api.js, so
 // a Meraki deploy can break them). Recovering a lost authenticator, with a
 // backup or emailed code, is deliberately left to the official site.
-import { SUPABASE_URL, SUPABASE_ANON_KEY, authedFetch, callServerFn, startSession, updateTokens, refreshSession } from './api.js';
+import { SUPABASE_URL, SUPABASE_ANON_KEY, AUTH_API_VERSION, authedFetch, callServerFn, startSession, updateTokens, refreshSession, getSession, jwtAal } from './api.js';
 
 const SERVER_FNS = {
   newBackupCodes: '150abfdca47bba770803ae0bcb1f61aca8464c1e4743453d586fdb2b6e6571dc',
@@ -18,18 +18,32 @@ export const BACKUP_CODES_PER_SET = 8;
 export class WrongCodeError extends Error {}
 export class TooManyAttemptsError extends Error {}
 
+function normalizeCode(code) {
+  return String(code ?? '').replace(/\D/g, '');
+}
+
+function verifiedTotpFactor(user) {
+  return (user?.factors ?? []).find((f) => f.factor_type === 'totp' && f.status === 'verified') ?? null;
+}
+
 // POSTs to Supabase Auth as `token` when given (the half-signed-in tokens of
 // a login waiting on its code), otherwise as the stored session.
-async function authPost(path, body, token) {
+async function authPost(path, body, token, { wrongCodeOn4xx = false } = {}) {
   const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   const resp = token
-    ? await fetch(`${SUPABASE_URL}/auth/v1${path}`, { ...init, headers: { ...init.headers, apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` } })
+    ? await fetch(`${SUPABASE_URL}/auth/v1${path}`, {
+        ...init,
+        headers: { ...init.headers, apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION, Authorization: `Bearer ${token}` },
+      })
     : await authedFetch(`/auth/v1${path}`, init);
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
     const message = `POST ${path} failed (${resp.status}): ${text.slice(0, 200)}`;
     if (resp.status === 429) throw new TooManyAttemptsError(message);
-    throw resp.status === 400 || resp.status === 422 ? new WrongCodeError(message) : new Error(message);
+    if (wrongCodeOn4xx && (resp.status === 400 || resp.status === 422)) throw new WrongCodeError(message);
+    const err = new Error(message);
+    err.status = resp.status;
+    throw err;
   }
   return resp.json();
 }
@@ -38,15 +52,85 @@ async function authPost(path, body, token) {
 // (supabase-js challengeAndVerify), so the challenge can't expire in between.
 // Resolves to the aal2 token response.
 async function challengeAndVerify(factorId, code, token) {
-  const challenge = await authPost(`/factors/${factorId}/challenge`, { factorId }, token);
-  return authPost(`/factors/${factorId}/verify`, { challenge_id: challenge.id, code: code.trim() }, token);
+  const challenge = await authPost(`/factors/${factorId}/challenge`, { factorId }, token, { wrongCodeOn4xx: false });
+  return authPost(`/factors/${factorId}/verify`, { challenge_id: challenge.id, code: normalizeCode(code) }, token, { wrongCodeOn4xx: true });
+}
+
+async function refreshPendingToken(pending) {
+  const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION },
+    body: JSON.stringify({ refresh_token: pending.tokens.refresh_token }),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    const err = new Error(`POST /token?grant_type=refresh_token failed (${resp.status}): ${text.slice(0, 200)}`);
+    err.status = resp.status;
+    throw err;
+  }
+  pending.tokens = await resp.json();
+  return pending.tokens;
+}
+
+async function fetchPendingFactorId(pending) {
+  const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION, Authorization: `Bearer ${pending.tokens.access_token}` },
+  });
+  if (!resp.ok) throw new Error(`GET /auth/v1/user failed (${resp.status})`);
+  const factor = verifiedTotpFactor(await resp.json());
+  if (!factor) throw new Error('No verified authenticator found');
+  pending.factorId = factor.id;
+  return factor.id;
 }
 
 /** Finishes a password login that stopped for a code (see api.login) with the
- * authenticator's 6-digit code. */
+ * authenticator's 6-digit code, or upgrades an existing aal1 session. */
 export async function verifyLoginCode(pending, code) {
-  const v = await challengeAndVerify(pending.factorId, code, pending.tokens.access_token);
+  const factorId = pending.factorId || (await fetchPendingFactorId(pending));
+  let v;
+  try {
+    v = await challengeAndVerify(factorId, code, pending.tokens.access_token);
+  } catch (err) {
+    if (err.status === 401 && pending.tokens?.refresh_token) {
+      await refreshPendingToken(pending);
+      v = await challengeAndVerify(factorId, code, pending.tokens.access_token);
+    } else {
+      throw err;
+    }
+  }
+  if (pending.upgradeExisting) {
+    updateTokens(v);
+    return getSession();
+  }
   return startSession(v, pending.email, pending.invisible);
+}
+
+/** Checks whether the current stored session is stuck at aal1 on an account
+ * that requires a verified TOTP authenticator, returning a pending-MFA object
+ * for verifyLoginCode() or null otherwise. */
+export async function checkSessionMfa() {
+  const s = getSession();
+  if (!s || jwtAal(s.access_token) !== 'aal1') return null;
+  const factor = await getAuthenticator();
+  if (!factor) return null;
+  return {
+    factorId: factor.id,
+    tokens: { access_token: s.access_token, refresh_token: s.refresh_token },
+    email: s.email,
+    invisible: true,
+    upgradeExisting: true,
+  };
+}
+
+/** Best-effort sign-out of a half-signed-in aal1 session when the user cancels
+ * the 2FA prompt. */
+export function cancelPendingLogin(pending) {
+  const token = pending?.tokens?.access_token;
+  if (!token) return Promise.resolve();
+  return fetch(`${SUPABASE_URL}/auth/v1/logout?scope=local`, {
+    method: 'POST',
+    headers: { apikey: SUPABASE_ANON_KEY, 'X-Supabase-Api-Version': AUTH_API_VERSION, Authorization: `Bearer ${token}` },
+  }).then(() => {}, () => {});
 }
 
 async function currentUser() {
@@ -59,7 +143,7 @@ async function currentUser() {
  * verification is off. An enrolment that was never confirmed doesn't count. */
 export async function getAuthenticator() {
   const user = await currentUser();
-  const factor = (user.factors ?? []).find((f) => f.factor_type === 'totp' && f.status === 'verified');
+  const factor = verifiedTotpFactor(user);
   return factor ? { id: factor.id, createdAt: factor.created_at } : null;
 }
 
@@ -83,7 +167,13 @@ async function authedJson(path, init) {
 export async function startEnrollment(now = new Date()) {
   const user = await currentUser();
   for (const factor of user.factors ?? []) {
-    if (factor.status !== 'verified') await authedJson(`/auth/v1/factors/${factor.id}`, { method: 'DELETE' });
+    if (factor.status !== 'verified') {
+      const del = await authedFetch(`/auth/v1/factors/${factor.id}`, { method: 'DELETE' });
+      if (!del.ok) {
+        const text = await del.text().catch(() => '');
+        throw new Error(`DELETE /auth/v1/factors/${factor.id} failed (${del.status}): ${text.slice(0, 200)}`);
+      }
+    }
   }
   const factor = await authedJson('/auth/v1/factors', {
     method: 'POST',
